@@ -362,12 +362,18 @@ write_config() {
 
     install -d -m 0700 -o root -g root "$CONFIG_DIR"
 
-    python3 - "$CONFIG_PATH" "$server_url" "$agent_token" "$registration_token" <<'PY'
+    GUARDIAN_SERVER_URL="$server_url" \
+    GUARDIAN_AGENT_TOKEN="$agent_token" \
+    GUARDIAN_REGISTRATION_TOKEN="$registration_token" \
+    python3 - "$CONFIG_PATH" <<'PY'
 import json
 import os
 import sys
 
-path, server_url, agent_token, registration_token = sys.argv[1:5]
+path = sys.argv[1]
+server_url = os.environ["GUARDIAN_SERVER_URL"]
+agent_token = os.environ["GUARDIAN_AGENT_TOKEN"]
+registration_token = os.environ["GUARDIAN_REGISTRATION_TOKEN"]
 data = {}
 
 if os.path.exists(path):
@@ -773,6 +779,14 @@ fi
 if [[ -z "$AGENT_TOKEN" ]]; then
     die "Agent token is required on first install"
 fi
+
+case "$SERVER_URL" in
+    wss://*|https://*|ws://localhost*|ws://127.0.0.1*|ws://\[::1\]*|http://localhost*|http://127.0.0.1*)
+        ;;
+    *)
+        die "Server URL must use wss:// or https://. Plain transport is allowed only on loopback."
+        ;;
+esac
 
 if [[ -z "$REGISTRATION_TOKEN" && -n "$EXISTING_REGISTRATION_TOKEN" ]]; then
     REGISTRATION_TOKEN="$EXISTING_REGISTRATION_TOKEN"

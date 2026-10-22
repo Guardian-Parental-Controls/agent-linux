@@ -158,7 +158,7 @@ async fn run_dns_listener(
             }
             udp_result = udp_socket.recv_from(&mut udp_buffer) => {
                 let (received, peer_addr) = udp_result.map_err(|error| format!("UDP receive failed: {}", error))?;
-                let response = handle_udp_query(
+                let response = match handle_udp_query(
                     &udp_buffer[..received],
                     DnsQueryContext {
                         blocked_domains: blocked_domains.clone(),
@@ -167,7 +167,13 @@ async fn run_dns_listener(
                         linux_username: linux_username.clone(),
                     },
                     upstream_servers.clone(),
-                ).await?;
+                ).await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        eprintln!("ignoring malformed DNS query: {error}");
+                        continue;
+                    }
+                };
                 udp_socket
                     .send_to(&response, peer_addr)
                     .await

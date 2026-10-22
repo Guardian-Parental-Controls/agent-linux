@@ -5,6 +5,23 @@ use guardian_agent::update_verify;
 
 const DEFAULT_GITHUB_REPO: &str = "Guardian-Parental-Controls/agent-linux";
 
+fn validate_release_urls(download_url: &str, checksum_url: &str) -> Result<(), String> {
+    let download = reqwest::Url::parse(download_url)
+        .map_err(|error| format!("invalid release URL: {error}"))?;
+    let checksum = reqwest::Url::parse(checksum_url)
+        .map_err(|error| format!("invalid checksum URL: {error}"))?;
+    if download.scheme() != "https" || checksum.scheme() != "https" {
+        return Err("release and checksum URLs must use HTTPS".to_string());
+    }
+    if download.origin() != checksum.origin() {
+        return Err("release and checksum URLs must have the same trusted origin".to_string());
+    }
+    if !checksum.path().ends_with(".sha256") {
+        return Err("checksum URL must identify a .sha256 sidecar".to_string());
+    }
+    Ok(())
+}
+
 async fn download_release_bytes(
     client: &reqwest::Client,
     url: &str,
@@ -69,9 +86,11 @@ pub async fn apply_update(offer: UpdateOffer) -> Result<(), String> {
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| format!("Failed to build HTTP client: {error}"))?;
 
+    validate_release_urls(&download_url, &checksum_url)?;
     let bytes = download_release_bytes(&client, &download_url, "release archive").await?;
     let checksum_bytes = download_release_bytes(&client, &checksum_url, "release checksum").await?;
     let checksum_text = String::from_utf8(checksum_bytes)

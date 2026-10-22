@@ -363,13 +363,23 @@ fn poll_history_file(
         return false;
     }
 
-    let bytes_to_read = len - *offset;
+    const MAX_HISTORY_CHUNK: u64 = 64 * 1024;
+    let growth = len - *offset;
+    if growth > 8 * 1024 * 1024 {
+        eprintln!(
+            "terminal history growth of {growth} bytes is implausible; skipping {}",
+            path.display()
+        );
+        *offset = len;
+        return false;
+    }
+    let bytes_to_read = growth.min(MAX_HISTORY_CHUNK);
     let mut buffer = vec![0; bytes_to_read as usize];
     if file.read_exact(&mut buffer).is_err() {
         return false;
     }
 
-    *offset = len;
+    *offset = offset.saturating_add(bytes_to_read);
 
     let content = String::from_utf8_lossy(&buffer);
     let entries = match shell {

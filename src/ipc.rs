@@ -65,15 +65,18 @@ pub async fn read_framed_message<R: tokio::io::AsyncReadExt + Unpin>(
     let mut len_bytes = [0u8; 4];
     reader.read_exact(&mut len_bytes).await?;
     let len = u32::from_ne_bytes(len_bytes) as usize;
-    if len > 10 * 1024 * 1024 {
-        // Cap at 10MB to prevent excessive memory usage
+    if len > 256 * 1024 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "Message too large",
         ));
     }
     let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(10), reader.read_exact(&mut payload))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC payload read timed out")
+        })??;
     Ok(payload)
 }
 
@@ -187,9 +190,9 @@ async fn process_ipc_messages<
     loop {
         let payload = match read_framed_message(reader).await {
             Ok(bytes) => bytes,
-            Err(e) => {
-                if e.kind() != std::io::ErrorKind::UnexpectedEof {
-                    eprintln!("IPC connection error reading message: {}", e);
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::UnexpectedEof {
+                    eprintln!("IPC connection error reading message: {error}");
                 }
                 break;
             }
@@ -765,7 +768,7 @@ pub async fn run_ipc_server(
     // Enable read/write access for all local users (monitored users need to write to it)
     if let Ok(metadata) = fs::metadata(socket_path) {
         let mut permissions = metadata.permissions();
-        permissions.set_mode(0o666);
+        permissions.set_mode(0o660);
         if let Err(e) = fs::set_permissions(socket_path, permissions) {
             eprintln!("Warning: Failed to set Unix socket permissions: {}", e);
         }
@@ -776,11 +779,22 @@ pub async fn run_ipc_server(
         socket_path
     );
 
+    let client_limit = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
+                let permit = match client_limit.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        eprintln!("IPC: rejecting connection because the client limit is reached");
+                        continue;
+                    }
+                };
                 let active_tx = active_client_tx.clone();
-                tokio::spawn(handle_ipc_connection(stream, active_tx));
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    handle_ipc_connection(stream, active_tx).await;
+                });
             }
             Err(e) => {
                 eprintln!("IPC Socket accept error: {}", e);

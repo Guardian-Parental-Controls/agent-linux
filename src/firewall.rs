@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+use std::net::ToSocketAddrs;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 #[cfg(target_os = "linux")]
@@ -30,6 +32,7 @@ pub fn reconcile(policies: &[FirewallPolicy]) -> Result<(), String> {
         append_nat_redirect(policy, "tcp")?;
         append_dns_tls_block(policy, "udp")?;
         append_dns_tls_block(policy, "tcp")?;
+        append_doh_blocks(policy)?;
         // Guard only this UID's listen port. A cartesian product over all
         // managed ports creates contradictory REJECT rules that break
         // redirected DNS for every UID whenever 2+ users have domain policy
@@ -98,6 +101,56 @@ fn append_nat_redirect(policy: &FirewallPolicy, protocol: &str) -> Result<(), St
         "--to-ports",
         &policy.listen_port.to_string(),
     ])
+}
+
+#[cfg(target_os = "linux")]
+fn append_doh_blocks(policy: &FirewallPolicy) -> Result<(), String> {
+    const HOSTS: &[&str] = &[
+        "dns.google",
+        "dns.google.com",
+        "cloudflare-dns.com",
+        "mozilla.cloudflare-dns.com",
+        "dns.quad9.net",
+        "dns.nextdns.io",
+        "doh.opendns.com",
+        "dns.adguard-dns.com",
+    ];
+    let mut destinations = std::collections::BTreeSet::new();
+    for host in HOSTS {
+        let Ok(addresses) = (*host, 443).to_socket_addrs() else {
+            continue;
+        };
+        for address in addresses {
+            let ip = address.ip();
+            if !ip.is_loopback() && !ip.is_private() && !ip.is_link_local() {
+                destinations.insert(ip);
+            }
+        }
+    }
+    for ip in destinations {
+        for protocol in ["tcp", "udp"] {
+            let args = vec![
+                "-t".to_string(),
+                FILTER_TABLE.to_string(),
+                "-A".to_string(),
+                FILTER_CHAIN.to_string(),
+                "-m".to_string(),
+                "owner".to_string(),
+                "--uid-owner".to_string(),
+                policy.uid.to_string(),
+                "-p".to_string(),
+                protocol.to_string(),
+                "-d".to_string(),
+                ip.to_string(),
+                "--dport".to_string(),
+                "443".to_string(),
+                "-j".to_string(),
+                "REJECT".to_string(),
+            ];
+            run_iptables_owned(&args)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
