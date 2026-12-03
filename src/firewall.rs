@@ -122,7 +122,7 @@ fn append_doh_blocks(policy: &FirewallPolicy) -> Result<(), String> {
         };
         for address in addresses {
             let ip = address.ip();
-            if !ip.is_loopback() && !ip.is_private() && !ip.is_link_local() {
+            if is_public_dns_destination(ip) {
                 destinations.insert(ip);
             }
         }
@@ -151,6 +151,16 @@ fn append_doh_blocks(policy: &FirewallPolicy) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn is_public_dns_destination(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => !ip.is_loopback() && !ip.is_private() && !ip.is_link_local(),
+        std::net::IpAddr::V6(ip) => {
+            !ip.is_loopback() && !ip.is_unique_local() && !ip.is_unicast_link_local()
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -241,7 +251,7 @@ pub fn reconcile(_policies: &[FirewallPolicy]) -> Result<(), String> {
 mod tests {
     use super::FirewallPolicy;
     #[cfg(target_os = "linux")]
-    use super::build_port_guard_args;
+    use super::{build_port_guard_args, is_public_dns_destination};
 
     fn render_rules(policies: &[FirewallPolicy]) -> Vec<String> {
         let mut rules = Vec::new();
@@ -363,5 +373,25 @@ mod tests {
                 "REJECT",
             ]
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn doh_destinations_exclude_private_and_local_addresses() {
+        use std::net::IpAddr;
+
+        for address in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.1.1",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+        ] {
+            assert!(!is_public_dns_destination(address.parse::<IpAddr>().unwrap()));
+        }
+        for address in ["8.8.8.8", "2001:4860:4860::8888"] {
+            assert!(is_public_dns_destination(address.parse::<IpAddr>().unwrap()));
+        }
     }
 }
