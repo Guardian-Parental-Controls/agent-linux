@@ -8,6 +8,10 @@ const NAT_TABLE: &str = "nat";
 #[cfg(target_os = "linux")]
 const FILTER_TABLE: &str = "filter";
 #[cfg(target_os = "linux")]
+const IPTABLES: &str = "iptables";
+#[cfg(target_os = "linux")]
+const IP6TABLES: &str = "ip6tables";
+#[cfg(target_os = "linux")]
 const NAT_CHAIN: &str = "TIMEKPR_UID_DNS";
 #[cfg(target_os = "linux")]
 const FILTER_CHAIN: &str = "TIMEKPR_UID_EGRESS";
@@ -20,12 +24,15 @@ pub struct FirewallPolicy {
 
 #[cfg(target_os = "linux")]
 pub fn reconcile(policies: &[FirewallPolicy]) -> Result<(), String> {
-    ensure_chain(NAT_TABLE, NAT_CHAIN)?;
-    ensure_chain(FILTER_TABLE, FILTER_CHAIN)?;
-    ensure_jump(NAT_TABLE, "OUTPUT", NAT_CHAIN)?;
-    ensure_jump(FILTER_TABLE, "OUTPUT", FILTER_CHAIN)?;
-    flush_chain(NAT_TABLE, NAT_CHAIN)?;
-    flush_chain(FILTER_TABLE, FILTER_CHAIN)?;
+    ensure_chain(IPTABLES, NAT_TABLE, NAT_CHAIN)?;
+    ensure_chain(IPTABLES, FILTER_TABLE, FILTER_CHAIN)?;
+    ensure_chain(IP6TABLES, FILTER_TABLE, FILTER_CHAIN)?;
+    ensure_jump(IPTABLES, NAT_TABLE, "OUTPUT", NAT_CHAIN)?;
+    ensure_jump(IPTABLES, FILTER_TABLE, "OUTPUT", FILTER_CHAIN)?;
+    ensure_jump(IP6TABLES, FILTER_TABLE, "OUTPUT", FILTER_CHAIN)?;
+    flush_chain(IPTABLES, NAT_TABLE, NAT_CHAIN)?;
+    flush_chain(IPTABLES, FILTER_TABLE, FILTER_CHAIN)?;
+    flush_chain(IP6TABLES, FILTER_TABLE, FILTER_CHAIN)?;
 
     for policy in policies {
         append_nat_redirect(policy, "udp")?;
@@ -46,39 +53,44 @@ pub fn reconcile(policies: &[FirewallPolicy]) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn ensure_chain(table: &str, chain: &str) -> Result<(), String> {
-    let status = Command::new("iptables")
+fn ensure_chain(command: &str, table: &str, chain: &str) -> Result<(), String> {
+    let status = Command::new(command)
         .args(["-t", table, "-L", chain])
         .status()
-        .map_err(|error| format!("failed to inspect iptables chain {}: {}", chain, error))?;
+        .map_err(|error| format!("failed to inspect {} chain {}: {}", command, chain, error))?;
     if status.success() {
         return Ok(());
     }
 
-    run_iptables(["-t", table, "-N", chain])
+    run_iptables_with(command, ["-t", table, "-N", chain])
 }
 
 #[cfg(target_os = "linux")]
-fn ensure_jump(table: &str, from_chain: &str, to_chain: &str) -> Result<(), String> {
-    let status = Command::new("iptables")
+fn ensure_jump(
+    command: &str,
+    table: &str,
+    from_chain: &str,
+    to_chain: &str,
+) -> Result<(), String> {
+    let status = Command::new(command)
         .args(["-t", table, "-C", from_chain, "-j", to_chain])
         .status()
         .map_err(|error| {
             format!(
-                "failed to inspect iptables jump {} -> {}: {}",
-                from_chain, to_chain, error
+                "failed to inspect {} jump {} -> {}: {}",
+                command, from_chain, to_chain, error
             )
         })?;
     if status.success() {
         return Ok(());
     }
 
-    run_iptables(["-t", table, "-A", from_chain, "-j", to_chain])
+    run_iptables_with(command, ["-t", table, "-A", from_chain, "-j", to_chain])
 }
 
 #[cfg(target_os = "linux")]
-fn flush_chain(table: &str, chain: &str) -> Result<(), String> {
-    run_iptables(["-t", table, "-F", chain])
+fn flush_chain(command: &str, table: &str, chain: &str) -> Result<(), String> {
+    run_iptables_with(command, ["-t", table, "-F", chain])
 }
 
 #[cfg(target_os = "linux")]
@@ -147,7 +159,7 @@ fn append_doh_blocks(policy: &FirewallPolicy) -> Result<(), String> {
                 "-j".to_string(),
                 "REJECT".to_string(),
             ];
-            run_iptables_owned(&args)?;
+            run_iptables_owned(iptables_command_for_ip(ip), &args)?;
         }
     }
     Ok(())
@@ -160,6 +172,14 @@ fn is_public_dns_destination(ip: std::net::IpAddr) -> bool {
         std::net::IpAddr::V6(ip) => {
             !ip.is_loopback() && !ip.is_unique_local() && !ip.is_unicast_link_local()
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn iptables_command_for_ip(ip: std::net::IpAddr) -> &'static str {
+    match ip {
+        std::net::IpAddr::V4(_) => IPTABLES,
+        std::net::IpAddr::V6(_) => IP6TABLES,
     }
 }
 
@@ -186,7 +206,7 @@ fn append_dns_tls_block(policy: &FirewallPolicy, protocol: &str) -> Result<(), S
 #[cfg(target_os = "linux")]
 fn append_port_guard(uid: u32, port: u16, protocol: &str) -> Result<(), String> {
     let args = build_port_guard_args(uid, port, protocol);
-    run_iptables_owned(&args)
+    run_iptables_owned(IPTABLES, &args)
 }
 
 #[cfg(target_os = "linux")]
@@ -212,32 +232,37 @@ fn build_port_guard_args(uid: u32, port: u16, protocol: &str) -> Vec<String> {
 
 #[cfg(target_os = "linux")]
 fn run_iptables<const N: usize>(args: [&str; N]) -> Result<(), String> {
-    let output = Command::new("iptables")
-        .args(args)
-        .output()
-        .map_err(|error| format!("failed to run iptables: {}", error))?;
-
-    if output.status.success() {
-        return Ok(());
-    }
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    Err(format!("iptables command failed: {}", stderr.trim()))
+    run_iptables_with(IPTABLES, args)
 }
 
 #[cfg(target_os = "linux")]
-fn run_iptables_owned(args: &[String]) -> Result<(), String> {
-    let output = Command::new("iptables")
+fn run_iptables_with<const N: usize>(command: &str, args: [&str; N]) -> Result<(), String> {
+    let output = Command::new(command)
         .args(args)
         .output()
-        .map_err(|error| format!("failed to run iptables: {}", error))?;
+        .map_err(|error| format!("failed to run {}: {}", command, error))?;
 
     if output.status.success() {
         return Ok(());
     }
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    Err(format!("iptables command failed: {}", stderr.trim()))
+    Err(format!("{} command failed: {}", command, stderr.trim()))
+}
+
+#[cfg(target_os = "linux")]
+fn run_iptables_owned(command: &str, args: &[String]) -> Result<(), String> {
+    let output = Command::new(command)
+        .args(args)
+        .output()
+        .map_err(|error| format!("failed to run {}: {}", command, error))?;
+
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(format!("{} command failed: {}", command, stderr.trim()))
 }
 
 #[cfg(target_os = "windows")]
@@ -251,7 +276,7 @@ pub fn reconcile(_policies: &[FirewallPolicy]) -> Result<(), String> {
 mod tests {
     use super::FirewallPolicy;
     #[cfg(target_os = "linux")]
-    use super::{build_port_guard_args, is_public_dns_destination};
+    use super::{build_port_guard_args, iptables_command_for_ip, is_public_dns_destination};
 
     fn render_rules(policies: &[FirewallPolicy]) -> Vec<String> {
         let mut rules = Vec::new();
@@ -393,5 +418,20 @@ mod tests {
         for address in ["8.8.8.8", "2001:4860:4860::8888"] {
             assert!(is_public_dns_destination(address.parse::<IpAddr>().unwrap()));
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn doh_rules_use_the_firewall_command_for_the_address_family() {
+        use std::net::IpAddr;
+
+        assert_eq!(
+            iptables_command_for_ip("8.8.8.8".parse::<IpAddr>().unwrap()),
+            "iptables"
+        );
+        assert_eq!(
+            iptables_command_for_ip("2001:4860:4860::8844".parse::<IpAddr>().unwrap()),
+            "ip6tables"
+        );
     }
 }

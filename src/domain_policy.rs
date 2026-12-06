@@ -240,17 +240,17 @@ impl DomainPolicyRuntime {
         if self.restored {
             return Ok(());
         }
-        self.restored = true;
 
         if self.state_path.exists() {
             let restored = load_state(&self.state_path)?;
-            self.current_state = restored.clone();
             self.apply_state(&restored).await?;
+            self.current_state = restored;
         } else {
             self.apply_state(&PersistedDomainPolicyState::default())
                 .await?;
         }
 
+        self.restored = true;
         Ok(())
     }
 
