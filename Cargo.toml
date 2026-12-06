@@ -15,6 +15,11 @@ name = "guardian-overlay-helper"
 path = "src/overlay_helper_main.rs"
 required-features = ["cef-overlay"]
 
+[[bin]]
+name = "guardian-overlay-bundler"
+path = "src/overlay_bundler_main.rs"
+required-features = ["cef-overlay"]
+
 [features]
 default = []
 cef-overlay = ["dep:cef"]
