@@ -57,3 +57,6 @@ getrandom = "0.3"
 kdotool = "0.2.3"
 libc = "0.2"
 dmidecode = "1"
+
+[dev-dependencies]
+tokio = { version = "1.35", features = ["test-util"] }

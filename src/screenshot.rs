@@ -13,6 +13,11 @@ use uuid::Uuid;
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+#[path = "screenshot_command.rs"]
+mod screenshot_command;
 
 const MAX_CAPTURE_WIDTH: u32 = 1280;
 const JPEG_QUALITY: u8 = 75;
@@ -168,6 +173,25 @@ fn run_as_user(
     program: &str,
     args: &[&str],
 ) -> Option<std::process::Output> {
+    run_as_user_with_timeout(
+        username,
+        uid,
+        env_pairs,
+        program,
+        args,
+        Duration::from_secs(10),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn run_as_user_with_timeout(
+    username: &str,
+    uid: u32,
+    env_pairs: &[(&str, &str)],
+    program: &str,
+    args: &[&str],
+    limit: Duration,
+) -> Option<std::process::Output> {
     let runtime_dir = format!("/run/user/{uid}");
     if !Path::new(&runtime_dir).exists() {
         return None;
@@ -181,17 +205,23 @@ fn run_as_user(
     }
     command.arg(program);
     command.args(args);
-    command.output().ok()
+    match screenshot_command::output(&mut command, limit) {
+        Ok(output) => Some(output),
+        Err(error) => {
+            eprintln!("Screenshot tool {program} failed: {error}");
+            None
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn capture_raw_image(username: &str, uid: u32) -> Option<Vec<u8>> {
-    println!(
+    eprintln!(
         "capture_raw_image: attempting Wayland capture for user {}",
         username
     );
     for wayland_display in ["wayland-0", "wayland-1"] {
-        println!(
+        eprintln!(
             "capture_raw_image: trying wayland display {}",
             wayland_display
         );
@@ -203,13 +233,13 @@ fn capture_raw_image(username: &str, uid: u32) -> Option<Vec<u8>> {
             &["-"],
         ) {
             if output.status.success() && !output.stdout.is_empty() {
-                println!(
+                eprintln!(
                     "capture_raw_image: wayland capture succeeded for {}",
                     wayland_display
                 );
                 return Some(output.stdout);
             } else {
-                println!(
+                eprintln!(
                     "capture_raw_image: wayland capture failed for {} (exit code: {:?}, stdout len: {}, stderr: \"{}\")",
                     wayland_display,
                     output.status.code(),
@@ -218,18 +248,18 @@ fn capture_raw_image(username: &str, uid: u32) -> Option<Vec<u8>> {
                 );
             }
         } else {
-            println!(
+            eprintln!(
                 "capture_raw_image: run_as_user returned None for wayland display {}",
                 wayland_display
             );
         }
 
         // Fallback: try spectacle (KDE Wayland tool)
-        println!(
+        eprintln!(
             "capture_raw_image: trying spectacle fallback for wayland display {}",
             wayland_display
         );
-        let temp_path = format!("/tmp/guardian-shot-{username}.png");
+        let temp_path = format!("/tmp/guardian-shot-{uid}-{}.png", Uuid::new_v4());
         let _ = std::fs::remove_file(&temp_path);
         if let Some(output) = run_as_user(
             username,
@@ -244,14 +274,14 @@ fn capture_raw_image(username: &str, uid: u32) -> Option<Vec<u8>> {
             if output.status.success() && Path::new(&temp_path).exists() {
                 if let Ok(bytes) = std::fs::read(&temp_path) {
                     let _ = std::fs::remove_file(&temp_path);
-                    println!(
+                    eprintln!(
                         "capture_raw_image: spectacle capture succeeded for display {}",
                         wayland_display
                     );
                     return Some(bytes);
                 }
             } else {
-                println!(
+                eprintln!(
                     "capture_raw_image: spectacle capture failed for {} (exit code: {:?}, stderr: \"{}\")",
                     wayland_display,
                     output.status.code(),
@@ -262,13 +292,13 @@ fn capture_raw_image(username: &str, uid: u32) -> Option<Vec<u8>> {
         let _ = std::fs::remove_file(&temp_path);
     }
 
-    println!(
+    eprintln!(
         "capture_raw_image: attempting X11 capture for user {}",
         username
     );
     let xauth_file = find_xauthority(uid, username);
     for display in [":0", ":1"] {
-        println!("capture_raw_image: trying display {}", display);
+        eprintln!("capture_raw_image: trying display {}", display);
         let mut env_vars = vec![("DISPLAY", display)];
         if let Some(ref xauth) = xauth_file {
             env_vars.push(("XAUTHORITY", xauth));
@@ -276,13 +306,13 @@ fn capture_raw_image(username: &str, uid: u32) -> Option<Vec<u8>> {
 
         if let Some(output) = run_as_user(username, uid, &env_vars, "scrot", &["-p", "-"]) {
             if output.status.success() && !output.stdout.is_empty() {
-                println!(
+                eprintln!(
                     "capture_raw_image: scrot capture succeeded for display {}",
                     display
                 );
                 return Some(output.stdout);
             } else {
-                println!(
+                eprintln!(
                     "capture_raw_image: scrot capture failed for display {} (exit code: {:?}, stdout len: {}, stderr: \"{}\")",
                     display,
                     output.status.code(),
@@ -299,13 +329,13 @@ fn capture_raw_image(username: &str, uid: u32) -> Option<Vec<u8>> {
             &["-window", "root", "png:-"],
         ) {
             if output.status.success() && !output.stdout.is_empty() {
-                println!(
+                eprintln!(
                     "capture_raw_image: import capture succeeded for display {}",
                     display
                 );
                 return Some(output.stdout);
             } else {
-                println!(
+                eprintln!(
                     "capture_raw_image: import capture failed for display {} (exit code: {:?}, stdout len: {}, stderr: \"{}\")",
                     display,
                     output.status.code(),
@@ -326,7 +356,7 @@ fn active_window_title_kwin(username: &str, uid: u32) -> Option<String> {
     let current_exe = match std::env::current_exe() {
         Ok(path) => path.to_string_lossy().into_owned(),
         Err(e) => {
-            println!(
+            eprintln!(
                 "active_window_title_kwin: failed to get current exe path: {}",
                 e
             );
@@ -334,13 +364,13 @@ fn active_window_title_kwin(username: &str, uid: u32) -> Option<String> {
         }
     };
 
-    println!(
+    eprintln!(
         "active_window_title_kwin: invoking active window helper for user '{}' (UID {})",
         username, uid
     );
 
     // Execute our own binary as the target user, with the --active-window-helper flag
-    if let Some(output) = run_as_user(
+    if let Some(output) = run_as_user_with_timeout(
         username,
         uid,
         &[
@@ -349,25 +379,26 @@ fn active_window_title_kwin(username: &str, uid: u32) -> Option<String> {
         ],
         &current_exe,
         &["--active-window-helper"],
+        Duration::from_secs(5),
     ) {
         if output.status.success() {
             let title = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if !title.is_empty() {
-                println!(
+                eprintln!(
                     "active_window_title_kwin: helper succeeded, title: '{}'",
                     title
                 );
                 return Some(title);
             }
         } else {
-            println!(
+            eprintln!(
                 "active_window_title_kwin: helper failed (exit code: {:?}, stderr: '{}')",
                 output.status.code(),
                 String::from_utf8_lossy(&output.stderr).trim()
             );
         }
     } else {
-        println!(
+        eprintln!(
             "active_window_title_kwin: failed to run helper as user {}",
             username
         );
@@ -379,7 +410,7 @@ fn active_window_title_kwin(username: &str, uid: u32) -> Option<String> {
 fn active_window_title_gnome(username: &str, uid: u32) -> Option<String> {
     let eval_string =
         "global.get_window_actors().find(a => a.meta_window.has_focus()).meta_window.get_title()";
-    let output = run_as_user(
+    let output = run_as_user_with_timeout(
         username,
         uid,
         &[(
@@ -398,6 +429,7 @@ fn active_window_title_gnome(username: &str, uid: u32) -> Option<String> {
             "org.gnome.Shell.Eval",
             eval_string,
         ],
+        Duration::from_secs(5),
     )?;
     if output.status.success() {
         let stdout_str = String::from_utf8_lossy(&output.stdout);
@@ -417,7 +449,7 @@ fn active_window_title_gnome(username: &str, uid: u32) -> Option<String> {
 fn active_window_title(username: &str, uid: u32) -> Option<String> {
     // 1. Try KWin (KDE Plasma) Wayland scripting D-Bus method
     if let Some(title) = active_window_title_kwin(username, uid) {
-        println!(
+        eprintln!(
             "active_window_title: found active window via KWin: '{}'",
             title
         );
@@ -426,7 +458,7 @@ fn active_window_title(username: &str, uid: u32) -> Option<String> {
 
     // 2. Try GNOME Shell Eval D-Bus method
     if let Some(title) = active_window_title_gnome(username, uid) {
-        println!(
+        eprintln!(
             "active_window_title: found active window via GNOME: '{}'",
             title
         );
@@ -435,17 +467,18 @@ fn active_window_title(username: &str, uid: u32) -> Option<String> {
 
     // 3. Fallback: xdotool (for X11/XWayland)
     for display in [":0", ":1"] {
-        if let Some(output) = run_as_user(
+        if let Some(output) = run_as_user_with_timeout(
             username,
             uid,
             &[("DISPLAY", display)],
             "xdotool",
             &["getactivewindow", "getwindowname"],
+            Duration::from_secs(5),
         ) {
             if output.status.success() {
                 let title = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 if !title.is_empty() {
-                    println!(
+                    eprintln!(
                         "active_window_title: found active window via xdotool: '{}'",
                         title
                     );
@@ -455,7 +488,7 @@ fn active_window_title(username: &str, uid: u32) -> Option<String> {
         }
     }
 
-    println!(
+    eprintln!(
         "active_window_title: could not resolve active window title for {}",
         username
     );
@@ -477,13 +510,13 @@ fn parse_loginctl_line(line: &str) -> Option<(&str, String)> {
 
 #[cfg(target_os = "linux")]
 fn discover_active_usernames() -> Vec<String> {
-    let output = match Command::new("loginctl")
-        .args(["list-sessions", "--no-legend"])
-        .output()
-    {
+    let output = match screenshot_command::output(
+        Command::new("loginctl").args(["list-sessions", "--no-legend"]),
+        Duration::from_secs(5),
+    ) {
         Ok(output) if output.status.success() => output,
         _ => {
-            println!(
+            eprintln!(
                 "discover_active_usernames: loginctl execution failed or returned non-zero status"
             );
             return Vec::new();
@@ -492,7 +525,7 @@ fn discover_active_usernames() -> Vec<String> {
 
     let mut usernames = Vec::new();
     let session_text = String::from_utf8_lossy(&output.stdout);
-    println!(
+    eprintln!(
         "discover_active_usernames: raw session list:\n{}",
         session_text
     );
@@ -503,8 +536,8 @@ fn discover_active_usernames() -> Vec<String> {
         if username == "root" || usernames.iter().any(|existing| existing == &username) {
             continue;
         }
-        let detail = Command::new("loginctl")
-            .args([
+        let detail = screenshot_command::output(
+            Command::new("loginctl").args([
                 "show-session",
                 session_id,
                 "-p",
@@ -513,11 +546,12 @@ fn discover_active_usernames() -> Vec<String> {
                 "State",
                 "-p",
                 "Class",
-            ])
-            .output();
+            ]),
+            Duration::from_secs(5),
+        );
         if let Ok(detail) = detail {
             let detail_text = String::from_utf8_lossy(&detail.stdout).to_lowercase();
-            println!(
+            eprintln!(
                 "discover_active_usernames: session {} details:\n{}",
                 session_id, detail_text
             );
@@ -527,25 +561,25 @@ fn discover_active_usernames() -> Vec<String> {
             let is_active =
                 detail_text.contains("state=active") || detail_text.contains("state=online");
             if is_graphical && is_active {
-                println!(
+                eprintln!(
                     "discover_active_usernames: session {} (user {}) is graphical and active",
                     session_id, username
                 );
                 usernames.push(username);
             } else {
-                println!(
+                eprintln!(
                     "discover_active_usernames: session {} (user {}) is not graphical/active: is_graphical={}, is_active={}",
                     session_id, username, is_graphical, is_active
                 );
             }
         } else {
-            println!(
+            eprintln!(
                 "discover_active_usernames: failed to show details for session {}",
                 session_id
             );
         }
     }
-    println!(
+    eprintln!(
         "discover_active_usernames: discovered usernames: {:?}",
         usernames
     );
@@ -554,14 +588,14 @@ fn discover_active_usernames() -> Vec<String> {
 
 #[cfg(target_os = "linux")]
 fn capture_for_username(username: &str) -> Option<CapturedScreenshot> {
-    println!(
+    eprintln!(
         "capture_for_username: attempting capture for '{}'",
         username
     );
     let uid = match uid_for_username(username) {
         Some(uid) => uid,
         None => {
-            println!(
+            eprintln!(
                 "capture_for_username: user '{}' UID lookup failed",
                 username
             );
@@ -571,7 +605,7 @@ fn capture_for_username(username: &str) -> Option<CapturedScreenshot> {
     let raw = match capture_raw_image(username, uid) {
         Some(raw) => raw,
         None => {
-            println!(
+            eprintln!(
                 "capture_for_username: raw capture failed (no image bytes returned) for '{}' (UID {})",
                 username, uid
             );
@@ -581,14 +615,14 @@ fn capture_for_username(username: &str) -> Option<CapturedScreenshot> {
     let (jpeg_bytes, width, height) = match encode_image_bytes(&raw) {
         Some(res) => res,
         None => {
-            println!(
+            eprintln!(
                 "capture_for_username: image encoding/resizing failed for '{}'",
                 username
             );
             return None;
         }
     };
-    println!(
+    eprintln!(
         "capture_for_username: screenshot successfully captured for '{}' ({}x{}, {} bytes)",
         username,
         width,
@@ -903,7 +937,7 @@ mod win32 {
 
 #[cfg(target_os = "linux")]
 pub fn capture_screenshots(linux_username: Option<&str>) -> Vec<CapturedScreenshot> {
-    println!(
+    eprintln!(
         "capture_screenshots: requested for user: {:?}",
         linux_username
     );
@@ -913,7 +947,7 @@ pub fn capture_screenshots(linux_username: Option<&str>) -> Vec<CapturedScreensh
         discover_active_usernames()
     };
 
-    println!(
+    eprintln!(
         "capture_screenshots: final target list for screenshot: {:?}",
         targets
     );
@@ -923,7 +957,7 @@ pub fn capture_screenshots(linux_username: Option<&str>) -> Vec<CapturedScreensh
             captures.push(capture);
         }
     }
-    println!(
+    eprintln!(
         "capture_screenshots: finished capture, total screenshots: {}",
         captures.len()
     );
