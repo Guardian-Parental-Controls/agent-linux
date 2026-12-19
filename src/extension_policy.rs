@@ -114,6 +114,23 @@ pub fn reconcile_extension_policy(
     agent_token: Option<&str>,
     chrome_policy: Option<&ChromePolicy>,
 ) -> Result<(), String> {
+    reconcile_extension_policy_with_proxy(
+        active_username,
+        server_url,
+        agent_token,
+        chrome_policy,
+        None,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub fn reconcile_extension_policy_with_proxy(
+    active_username: Option<&str>,
+    server_url: &str,
+    agent_token: Option<&str>,
+    chrome_policy: Option<&ChromePolicy>,
+    proxy_server: Option<&str>,
+) -> Result<(), String> {
     let policy_dirs = [
         Path::new("/etc/opt/chrome/policies/managed"),
         Path::new("/etc/chromium/policies/managed"),
@@ -229,6 +246,40 @@ pub fn reconcile_extension_policy(
                     }
                 }
             }
+        }
+    }
+
+    if let Some(proxy_server) = proxy_server {
+        if let Some(obj) = policy_json.as_object_mut() {
+            obj.insert(
+                "ProxyMode".to_string(),
+                serde_json::json!("fixed_servers"),
+            );
+            obj.insert(
+                "ProxyServer".to_string(),
+                serde_json::json!(proxy_server),
+            );
+            obj.insert(
+                "ProxyBypassRules".to_string(),
+                serde_json::json!("<-loopback>"),
+            );
+            obj.insert("QuicAllowed".to_string(), serde_json::json!(false));
+            obj.insert(
+                "DnsOverHttpsMode".to_string(),
+                serde_json::json!("off"),
+            );
+            obj.insert(
+                "BuiltInDnsClientEnabled".to_string(),
+                serde_json::json!(false),
+            );
+            obj.insert(
+                "WebRtcIPHandling".to_string(),
+                serde_json::json!("disable_non_proxied_udp"),
+            );
+            obj.insert(
+                "WebRtcIPHandlingPolicy".to_string(),
+                serde_json::json!("disable_non_proxied_udp"),
+            );
         }
     }
 
@@ -837,15 +888,44 @@ pub fn run_reconcile(
     active_username: Option<&str>,
     chrome_policy: Option<&ChromePolicy>,
 ) -> Result<(), String> {
+    run_reconcile_with_proxy(active_username, chrome_policy, None)
+}
+
+pub fn run_reconcile_with_proxy(
+    active_username: Option<&str>,
+    chrome_policy: Option<&ChromePolicy>,
+    proxy_server: Option<&str>,
+) -> Result<(), String> {
     if let Some(config) = load_agent_config() {
-        reconcile_extension_policy(
-            active_username,
-            &config.server_url,
-            config.agent_token.as_deref(),
-            chrome_policy,
-        )
+        #[cfg(target_os = "linux")]
+        {
+            reconcile_extension_policy_with_proxy(
+                active_username,
+                &config.server_url,
+                config.agent_token.as_deref(),
+                chrome_policy,
+                proxy_server,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = proxy_server;
+            reconcile_extension_policy(
+                active_username,
+                &config.server_url,
+                config.agent_token.as_deref(),
+                chrome_policy,
+            )
+        }
     } else {
-        reconcile_extension_policy(None, "", None, None)
+        #[cfg(target_os = "linux")]
+        {
+            reconcile_extension_policy_with_proxy(None, "", None, None, None)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            reconcile_extension_policy(None, "", None, None)
+        }
     }
 }
 

@@ -20,11 +20,32 @@ fn init_sentry() -> Option<sentry::ClientInitGuard> {
 
 #[tokio::main]
 async fn main() {
-    let _sentry_guard = init_sentry();
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--xdg-browser-helper") {
+        if let Err(error) =
+            guardian_agent_linux::browser_default::run_cli_helper(&args[2..])
+        {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let _sentry_guard = init_sentry();
     if args.get(1).map(String::as_str) == Some("--screenshot-helper") {
         guardian_agent_linux::screenshots::run_capture_helper(args.get(2).map(String::as_str));
         return;
+    }
+    if args.get(1).map(String::as_str) == Some("--managed-browser") {
+        #[cfg(target_os = "linux")]
+        {
+            ipc::run_managed_browser_launcher(&args[2..]).await;
+            return;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("--managed-browser is only supported on Linux");
+            std::process::exit(1);
+        }
     }
     if args.len() >= 2
         && args

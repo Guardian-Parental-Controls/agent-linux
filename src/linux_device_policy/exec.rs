@@ -1,3 +1,8 @@
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use users::os::unix::UserExt;
+
 const SHELLS: &[&str] = &[
     "/bin/sh",
     "/usr/bin/sh",
@@ -62,6 +67,108 @@ fn normalize_path(path: &str) -> String {
     path.trim().to_string()
 }
 
+fn path_without_deleted_suffix(path: &str) -> &str {
+    path.strip_suffix(" (deleted)").unwrap_or(path)
+}
+
+fn read_magic(path: &str, len: usize) -> Option<Vec<u8>> {
+    let clean = path_without_deleted_suffix(path);
+    let mut file = File::open(Path::new(clean)).ok()?;
+    let mut bytes = vec![0u8; len];
+    let read = file.read(&mut bytes).ok()?;
+    bytes.truncate(read);
+    Some(bytes)
+}
+
+/// AppImages are ELF executables with an "AI\x01" or "AI\x02" signature at
+/// offset 8. Keep an extension fallback for unreadable files and launchers.
+pub fn has_appimage_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 11 && (&bytes[8..11] == b"AI\x01" || &bytes[8..11] == b"AI\x02")
+}
+
+pub fn is_appimage(exe_path: &str) -> bool {
+    let clean = path_without_deleted_suffix(exe_path);
+    if let Some(bytes) = read_magic(clean, 11)
+        && has_appimage_magic(&bytes)
+    {
+        return true;
+    }
+    clean.to_ascii_lowercase().ends_with(".appimage")
+}
+
+pub fn is_elf_executable(exe_path: &str) -> bool {
+    read_magic(exe_path, 4).is_some_and(|bytes| bytes == b"\x7fELF")
+}
+
+/// Classify user-controlled / removable executables as portable applications.
+/// Package-managed locations and installed compatibility runtimes stay usable.
+pub fn is_portable_path(path: &str, home_dir: Option<&str>) -> bool {
+    let clean = path_without_deleted_suffix(path).trim();
+    if clean.is_empty() || !clean.starts_with('/') {
+        return false;
+    }
+
+    if let Some(home) = home_dir {
+        let home = home.trim_end_matches('/');
+        if !home.is_empty()
+            && clean.starts_with(&format!("{home}/"))
+        {
+            let relative = &clean[home.len() + 1..];
+            const INSTALLED_APP_RELATIVE_PREFIXES: &[&str] = &[
+                ".local/share/Steam",
+                ".steam",
+                ".var/app",
+                "snap",
+                ".local/share/flatpak",
+            ];
+            if INSTALLED_APP_RELATIVE_PREFIXES.iter().any(|prefix| {
+                relative == *prefix || relative.starts_with(&format!("{prefix}/"))
+            }) {
+                return false;
+            }
+            return true;
+        }
+    }
+
+    const PORTABLE_ROOTS: &[&str] = &[
+        "/tmp/",
+        "/var/tmp/",
+        "/dev/shm/",
+        "/media/",
+        "/run/media/",
+        "/mnt/",
+    ];
+    if PORTABLE_ROOTS.iter().any(|root| clean.starts_with(root)) {
+        return true;
+    }
+
+    const SYSTEM_ROOTS: &[&str] = &[
+        "/usr/",
+        "/bin/",
+        "/sbin/",
+        "/lib/",
+        "/lib64/",
+        "/opt/",
+        "/snap/",
+        "/var/lib/flatpak/",
+        "/var/lib/snapd/",
+    ];
+    !SYSTEM_ROOTS.iter().any(|root| clean.starts_with(root))
+}
+
+pub fn is_portable_application(
+    username: &str,
+    exe_path: &str,
+    _argv: &[String],
+) -> bool {
+    if !is_elf_executable(exe_path) || is_appimage(exe_path) {
+        return false;
+    }
+    let home_dir = users::get_user_by_name(username)
+        .map(|user| user.home_dir().to_string_lossy().into_owned());
+    is_portable_path(exe_path, home_dir.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,5 +209,32 @@ mod tests {
 
         // Regular applications should NOT be blocked
         assert!(!is_terminal_blocked("/usr/bin/firefox", &[]));
+    }
+
+    #[test]
+    fn detects_appimage_magic_and_extension() {
+        assert!(has_appimage_magic(b"\x7fELF\x02\x01\x01\x00AI\x02rest"));
+        assert!(has_appimage_magic(b"\x7fELF\x02\x01\x01\x00AI\x01rest"));
+        assert!(!has_appimage_magic(b"\x7fELF\x02\x01\x01\x00XX\x02rest"));
+        assert!(is_appimage("/home/alice/Downloads/tool.AppImage"));
+    }
+
+    #[test]
+    fn classifies_portable_paths_without_blocking_installed_apps() {
+        let home = Some("/home/alice");
+        assert!(is_portable_path("/home/alice/Downloads/game/run", home));
+        assert!(is_portable_path("/tmp/extracted/app", home));
+        assert!(is_portable_path("/media/usb/portable", home));
+        assert!(is_portable_path("/home/alice/.local/bin/tool", home));
+        assert!(!is_portable_path("/usr/bin/firefox", home));
+        assert!(!is_portable_path("/opt/app/bin/run", home));
+        assert!(!is_portable_path(
+            "/home/alice/.var/app/org.videolan.VLC/run",
+            home,
+        ));
+        assert!(!is_portable_path(
+            "/home/alice/.local/share/Steam/steamapps/common/Game/game",
+            home,
+        ));
     }
 }

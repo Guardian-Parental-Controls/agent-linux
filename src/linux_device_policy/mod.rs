@@ -49,6 +49,18 @@ pub struct ConnectivityPolicy {
 pub struct ExecPolicy {
     #[serde(default, rename = "terminalAccessDisabled")]
     pub terminal_access_disabled: bool,
+    #[serde(default, rename = "appimageExecutionDisabled")]
+    pub appimage_execution_disabled: bool,
+    #[serde(default, rename = "portableAppExecutionDisabled")]
+    pub portable_app_execution_disabled: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkPolicy {
+    #[serde(default, rename = "directNetworkAccessDisabled")]
+    pub direct_network_access_disabled: bool,
+    #[serde(default, rename = "smbAccessDisabled")]
+    pub smb_access_disabled: bool,
 }
 
 pub use crate::extension_policy::ChromePolicy;
@@ -61,6 +73,8 @@ pub struct DevicePolicyPayload {
     pub connectivity: ConnectivityPolicy,
     #[serde(default)]
     pub exec: ExecPolicy,
+    #[serde(default)]
+    pub network: NetworkPolicy,
     #[serde(default)]
     pub chrome: ChromePolicy,
     #[serde(default, rename = "supportMessage")]
@@ -84,6 +98,7 @@ pub async fn initialize_runtime() -> Result<(), String> {
     let runtime = get_runtime();
     let mut guard = runtime.lock().await;
     guard.ensure_restored()?;
+    guard.reconcile_enforcement()?;
     drop(guard);
 
     if let Ok(connection) = Connection::system().await {
@@ -135,6 +150,37 @@ pub async fn check_terminal_exec_block(username: &str, exe_path: &str, argv: &[S
         exe_path,
         argv,
     )
+}
+
+/// Local AppImage and portable-app execution controls apply to every mapped
+/// account independently of which graphical session is currently active.
+pub async fn check_portable_exec_block(
+    username: &str,
+    exe_path: &str,
+    argv: &[String],
+) -> Option<&'static str> {
+    let runtime = get_runtime();
+    let guard = runtime.lock().await;
+    let policy = guard.current_state.users.get(username)?;
+    if policy.exec.appimage_execution_disabled && exec::is_appimage(exe_path) {
+        return Some("appimage_execution_disabled");
+    }
+    if policy.exec.portable_app_execution_disabled
+        && exec::is_portable_application(username, exe_path, argv)
+    {
+        return Some("portable_app_execution_disabled");
+    }
+    None
+}
+
+pub async fn user_network_policy(username: &str) -> Option<NetworkPolicy> {
+    let runtime = get_runtime();
+    let guard = runtime.lock().await;
+    guard
+        .current_state
+        .users
+        .get(username)
+        .map(|policy| policy.network.clone())
 }
 
 fn active_managed_user<'a>(
@@ -224,6 +270,25 @@ impl LinuxDevicePolicyRuntime {
         polkit::remove_all_managed_rules()?;
         bluetooth::reconcile(false)?;
 
+        let network_policies = self
+            .current_state
+            .users
+            .iter()
+            .filter_map(|(username, payload)| {
+                let user = users::get_user_by_name(username)?;
+                Some(crate::network_isolation::UserNetworkPolicy {
+                    username: username.clone(),
+                    uid: user.uid(),
+                    gid: user.primary_group_id(),
+                    direct_network_access_disabled: payload
+                        .network
+                        .direct_network_access_disabled,
+                    smb_access_disabled: payload.network.smb_access_disabled,
+                })
+            })
+            .collect::<Vec<_>>();
+        crate::network_isolation::reconcile(&network_policies)?;
+
         let Some(active_user) = active_managed_user(
             self.active_session_username.as_deref(),
             &self.current_state.users,
@@ -241,17 +306,31 @@ impl LinuxDevicePolicyRuntime {
         };
 
         println!(
-            "linux_device_policy: applying policy rules for active user '{}' (bluetooth_disabled={}, terminal_access_disabled={})",
+            "linux_device_policy: applying policy rules for active user '{}' (bluetooth_disabled={}, terminal_access_disabled={}, direct_network_access_disabled={})",
             active_user,
             payload.connectivity.bluetooth_disabled,
-            payload.exec.terminal_access_disabled
+            payload.exec.terminal_access_disabled,
+            payload.network.direct_network_access_disabled
         );
 
         polkit::reconcile(active_user, &payload)?;
         bluetooth::reconcile(payload.connectivity.bluetooth_disabled)?;
         self.enforced_username = Some(active_user.to_string());
 
-        let _ = crate::extension_policy::run_reconcile(Some(active_user), Some(&payload.chrome));
+        let proxy_server = if payload.network.direct_network_access_disabled {
+            users::get_user_by_name(active_user)
+                .and_then(|user| crate::network_isolation::proxy_url(user.uid()))
+        } else {
+            None
+        };
+        let extension_result = crate::extension_policy::run_reconcile_with_proxy(
+            Some(active_user),
+            Some(&payload.chrome),
+            proxy_server.as_deref(),
+        );
+        if let Err(error) = extension_result {
+            eprintln!("linux_device_policy: browser policy reconciliation failed: {error}");
+        }
         Ok(())
     }
 
@@ -296,6 +375,29 @@ mod tests {
         let payload = parse_device_policy(None);
         assert!(!payload.polkit.install_software_disabled);
         assert!(!payload.exec.terminal_access_disabled);
+        assert!(!payload.exec.appimage_execution_disabled);
+        assert!(!payload.exec.portable_app_execution_disabled);
+        assert!(!payload.network.direct_network_access_disabled);
+        assert!(!payload.network.smb_access_disabled);
+    }
+
+    #[test]
+    fn parse_device_policy_network_and_portable_fields() {
+        let raw = serde_json::json!({
+            "exec": {
+                "appimageExecutionDisabled": true,
+                "portableAppExecutionDisabled": true
+            },
+            "network": {
+                "directNetworkAccessDisabled": true,
+                "smbAccessDisabled": true
+            }
+        });
+        let payload = parse_device_policy(Some(&raw));
+        assert!(payload.exec.appimage_execution_disabled);
+        assert!(payload.exec.portable_app_execution_disabled);
+        assert!(payload.network.direct_network_access_disabled);
+        assert!(payload.network.smb_access_disabled);
     }
 
     #[test]
@@ -303,6 +405,7 @@ mod tests {
         let policy = DevicePolicyPayload {
             exec: ExecPolicy {
                 terminal_access_disabled: true,
+                ..ExecPolicy::default()
             },
             ..DevicePolicyPayload::default()
         };

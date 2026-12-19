@@ -489,6 +489,37 @@ mod linux_impl {
                         }
                     }
 
+                    // 1c. Local AppImage and portable-app execution controls
+                    if let Some(ref username) = username {
+                        if !exe_path.is_empty()
+                            && let Some(reason) =
+                                linux_device_policy::check_portable_exec_block(
+                                    username, &exe_path, &argv,
+                                )
+                                .await
+                        {
+                            println!(
+                                "netlink: blocking portable execution: user='{}', pid={}, comm='{}', exe='{}', reason='{}'",
+                                username, pid, comm, exe_path, reason
+                            );
+                            let _ = alert_tx.send(AppAlert {
+                                event_type: "app_blocked".to_string(),
+                                linux_username: username.clone(),
+                                payload: json!({
+                                    "reason": reason,
+                                    "application_name": &comm,
+                                    "executable_path": &exe_path,
+                                    "target_kind": "executable",
+                                    "pid": pid,
+                                    "enforcement_source": "linux_device_policy",
+                                    "disposition": "DENIED",
+                                }),
+                            });
+                            kill_pid(pid);
+                            continue;
+                        }
+                    }
+
                     // 2. AppArmor / static rule enforcement
                     if let Some(decision) = if let Some(ref username) = username {
                         if exe_path.is_empty() {

@@ -1,7 +1,9 @@
 #[cfg(target_os = "linux")]
+use std::io::Write;
+#[cfg(target_os = "linux")]
 use std::net::ToSocketAddrs;
 #[cfg(target_os = "linux")]
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 #[cfg(target_os = "linux")]
 const NAT_TABLE: &str = "nat";
@@ -15,11 +17,170 @@ const IP6TABLES: &str = "ip6tables";
 const NAT_CHAIN: &str = "TIMEKPR_UID_DNS";
 #[cfg(target_os = "linux")]
 const FILTER_CHAIN: &str = "TIMEKPR_UID_EGRESS";
+#[cfg(target_os = "linux")]
+const NFT_NETWORK_TABLE: &str = "guardian_network_control";
+#[cfg(target_os = "linux")]
+const BROWSER_CGROUP_PREFIX: &str = "guardian-browser-";
+
+/// Name of the per-account cgroup that identifies the managed browser.
+pub fn browser_cgroup_name(uid: u32) -> String {
+    format!("{}{}", BROWSER_CGROUP_PREFIX, uid)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FirewallPolicy {
     pub uid: u32,
     pub listen_port: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkFirewallPolicy {
+    pub uid: u32,
+    pub direct_network_access_disabled: bool,
+    pub smb_access_disabled: bool,
+    pub proxy_ip: Option<std::net::Ipv4Addr>,
+    pub proxy_port: u16,
+}
+
+#[cfg(target_os = "linux")]
+pub fn reconcile_network_control(policies: &[NetworkFirewallPolicy]) -> Result<(), String> {
+    let script = build_nft_network_script(policies)?;
+    run_nft_script(&script)
+}
+
+/// Remove Guardian's nftables network-control table without creating it when
+/// no account needs network controls. Safe after crashes or policy removal.
+#[cfg(target_os = "linux")]
+pub fn cleanup_network_control() -> Result<(), String> {
+    let output = match Command::new("nft")
+        .args(["list", "table", "inet", NFT_NETWORK_TABLE])
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "failed to inspect nftables table {}: {}",
+                NFT_NETWORK_TABLE, error
+            ));
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let normalized = stderr.to_ascii_lowercase();
+        if normalized.contains("no such file")
+            || normalized.contains("does not exist")
+            || normalized.contains("not found")
+        {
+            return Ok(());
+        }
+        return Err(format!(
+            "nft list table {} failed: {}",
+            NFT_NETWORK_TABLE,
+            stderr.trim()
+        ));
+    }
+    let delete = Command::new("nft")
+        .args(["delete", "table", "inet", NFT_NETWORK_TABLE])
+        .output()
+        .map_err(|error| format!("failed to run nft delete table: {}", error))?;
+    if !delete.status.success() {
+        let stderr = String::from_utf8_lossy(&delete.stderr);
+        return Err(format!(
+            "nft delete table {} failed: {}",
+            NFT_NETWORK_TABLE,
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_nft_script(script: &str) -> Result<(), String> {
+    let mut child = Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("failed to run nft: {}", error))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "failed to open nft stdin".to_string())?;
+    if let Err(error) = stdin.write_all(script.as_bytes()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("failed to write nft ruleset: {}", error));
+    }
+    drop(stdin);
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("failed to wait for nft: {}", error))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("nft command failed: {}", stderr.trim()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn build_nft_network_script(policies: &[NetworkFirewallPolicy]) -> Result<String, String> {
+    let mut output_rules = Vec::new();
+    let mut input_rules = Vec::new();
+    for policy in policies {
+        if policy.direct_network_access_disabled {
+            let proxy_ip = policy.proxy_ip.ok_or_else(|| {
+                format!("missing local proxy address for isolated UID {}", policy.uid)
+            })?;
+            let cgroup = browser_cgroup_name(policy.uid);
+            output_rules.push(format!(
+                "        meta skuid {} socket cgroupv2 level 1 \"{}\" ip daddr {} tcp dport {} accept",
+                policy.uid, cgroup, proxy_ip, policy.proxy_port
+            ));
+            output_rules.push(format!("        meta skuid {} reject", policy.uid));
+            input_rules.push(format!(
+                "        socket cgroupv2 level 1 \"{}\" ip saddr {} tcp sport {} accept",
+                cgroup, proxy_ip, policy.proxy_port
+            ));
+            input_rules.push(format!(
+                "        socket cgroupv2 level 1 \"{}\" drop",
+                cgroup
+            ));
+        } else if policy.smb_access_disabled {
+            for direction in ["dport", "sport"] {
+                output_rules.push(format!(
+                    "        meta skuid {} tcp {} {{ 137, 138, 139, 445 }} reject",
+                    policy.uid, direction
+                ));
+                output_rules.push(format!(
+                    "        meta skuid {} udp {} {{ 137, 138, 139, 445 }} reject",
+                    policy.uid, direction
+                ));
+            }
+        }
+    }
+
+    let mut script = String::new();
+    script.push_str(&format!("table inet {}\n", NFT_NETWORK_TABLE));
+    script.push_str(&format!("delete table inet {}\n", NFT_NETWORK_TABLE));
+    script.push_str(&format!("table inet {} {{\n", NFT_NETWORK_TABLE));
+    script.push_str("    chain output {\n");
+    script.push_str("        type filter hook output priority filter - 10; policy accept;\n");
+    for rule in output_rules {
+        script.push_str(&rule);
+        script.push('\n');
+    }
+    script.push_str("    }\n");
+    script.push_str("    chain input {\n");
+    script.push_str("        type filter hook input priority filter - 10; policy accept;\n");
+    for rule in input_rules {
+        script.push_str(&rule);
+        script.push('\n');
+    }
+    script.push_str("    }\n");
+    script.push_str("}\n");
+    Ok(script)
 }
 
 #[cfg(target_os = "linux")]
@@ -272,6 +433,16 @@ pub fn reconcile(_policies: &[FirewallPolicy]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+pub fn reconcile_network_control(_policies: &[NetworkFirewallPolicy]) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub fn cleanup_network_control() -> Result<(), String> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::FirewallPolicy;
@@ -418,6 +589,48 @@ mod tests {
         for address in ["8.8.8.8", "2001:4860:4860::8888"] {
             assert!(is_public_dns_destination(address.parse::<IpAddr>().unwrap()));
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn isolation_rules_allow_only_browser_proxy_and_reject_direct_egress() {
+        use super::{NetworkFirewallPolicy, build_nft_network_script};
+        let strict = NetworkFirewallPolicy {
+            uid: 1000,
+            direct_network_access_disabled: true,
+            smb_access_disabled: false,
+            proxy_ip: Some("127.64.3.232".parse().unwrap()),
+            proxy_port: 31280,
+        };
+        let smb = NetworkFirewallPolicy {
+            uid: 1001,
+            direct_network_access_disabled: false,
+            smb_access_disabled: true,
+            proxy_ip: None,
+            proxy_port: 31280,
+        };
+        let script = build_nft_network_script(&[strict, smb]).unwrap();
+        assert!(script.contains("table inet guardian_network_control"));
+        assert!(script.contains(
+            "meta skuid 1000 socket cgroupv2 level 1 \"guardian-browser-1000\" ip daddr 127.64.3.232 tcp dport 31280 accept"
+        ));
+        assert!(script.contains("meta skuid 1000 reject"));
+        assert!(script.contains(
+            "socket cgroupv2 level 1 \"guardian-browser-1000\" ip saddr 127.64.3.232 tcp sport 31280 accept"
+        ));
+        assert!(script.contains("socket cgroupv2 level 1 \"guardian-browser-1000\" drop"));
+        assert!(script.contains("meta skuid 1001 tcp dport { 137, 138, 139, 445 } reject"));
+        assert!(script.contains("meta skuid 1001 udp sport { 137, 138, 139, 445 } reject"));
+        assert!(!script.contains("guardian-browser-1001"));
+
+        let missing_proxy = NetworkFirewallPolicy {
+            uid: 1002,
+            direct_network_access_disabled: true,
+            smb_access_disabled: false,
+            proxy_ip: None,
+            proxy_port: 31280,
+        };
+        assert!(build_nft_network_script(&[missing_proxy]).is_err());
     }
 
     #[test]

@@ -2,7 +2,9 @@
 use crate::approval_deduper;
 #[cfg(target_os = "linux")]
 use crate::firewall::{self, FirewallPolicy};
-use crate::local_dns::{DnsPolicy, LocalDnsController};
+use crate::local_dns::{
+    DnsPolicy, LocalDnsController, domain_is_allowed, domain_is_blocked,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -134,6 +136,42 @@ pub async fn get_source_revisions() -> Result<HashMap<String, String>, String> {
     let mut guard = runtime.lock().await;
     guard.ensure_restored().await?;
     Ok(guard.state_summary().source_revisions)
+}
+
+/// Apply the same blocked-domain and explicit-allow rules to hostnames
+/// requested through the managed egress proxy for a Linux account.
+pub async fn is_domain_permitted_for_username(username: &str, domain: &str) -> bool {
+    let runtime = get_runtime();
+    let mut guard = runtime.lock().await;
+    if guard.ensure_restored().await.is_err() {
+        return false;
+    }
+
+    let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+
+    let policy = guard
+        .current_state
+        .policies
+        .values()
+        .find(|policy| policy.linux_username.trim() == username.trim());
+    let Some(policy) = policy else {
+        return true;
+    };
+
+    let blocked_domains: HashSet<String> = policy
+        .source_ids
+        .iter()
+        .filter_map(|source_id| guard.current_state.sources.get(source_id))
+        .flat_map(|source| source.domains.iter().cloned())
+        .collect();
+    if !domain_is_blocked(&normalized, &blocked_domains) {
+        return true;
+    }
+    let allowed_domains: HashSet<String> = policy.allowed_domains.iter().cloned().collect();
+    domain_is_allowed(&normalized, &allowed_domains)
 }
 
 pub async fn begin_sync_from_args(args: &serde_json::Value) -> Result<String, String> {

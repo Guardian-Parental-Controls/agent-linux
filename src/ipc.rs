@@ -140,6 +140,13 @@ enum IpcRequest {
         domain: String,
         duration_seconds: i32,
     },
+    #[serde(rename = "OPEN_MANAGED_BROWSER")]
+    OpenManagedBrowser {
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        env: Option<std::collections::HashMap<String, String>>,
+    },
 }
 
 #[cfg(target_os = "linux")]
@@ -349,6 +356,30 @@ async fn process_ipc_messages<
                 duration_seconds,
             } => {
                 let response = handle_ai_session_log(username, domain, duration_seconds).await;
+                if let Ok(res_bytes) = serde_json::to_vec(&response) {
+                    if let Err(e) = write_framed_message(writer, &res_bytes).await {
+                        eprintln!("IPC error writing response: {}", e);
+                        break;
+                    }
+                }
+            }
+            IpcRequest::OpenManagedBrowser { url, env } => {
+                let response = match crate::network_isolation::launch_managed_browser(
+                    username,
+                    url.as_deref(),
+                    env.as_ref(),
+                )
+                .await
+                {
+                    Ok(()) => serde_json::json!({
+                        "success": true,
+                        "message": "Managed Guardian browser launched"
+                    }),
+                    Err(message) => serde_json::json!({
+                        "success": false,
+                        "message": message
+                    }),
+                };
                 if let Ok(res_bytes) = serde_json::to_vec(&response) {
                     if let Err(e) = write_framed_message(writer, &res_bytes).await {
                         eprintln!("IPC error writing response: {}", e);
@@ -765,12 +796,17 @@ pub async fn run_ipc_server(
     let listener = tokio::net::UnixListener::bind(socket_path)
         .map_err(|e| format!("Failed to bind to Unix socket: {}", e))?;
 
-    // Enable read/write access for all local users (monitored users need to write to it)
+    // Enable read/write access for all local users (monitored users need to
+    // reach the managed browser launcher). Every privileged handler authorizes
+    // the caller from SO_PEERCRED rather than trusting the socket path.
     if let Ok(metadata) = fs::metadata(socket_path) {
         let mut permissions = metadata.permissions();
-        permissions.set_mode(0o660);
+        permissions.set_mode(0o666);
         if let Err(e) = fs::set_permissions(socket_path, permissions) {
-            eprintln!("Warning: Failed to set Unix socket permissions: {}", e);
+            eprintln!(
+                "Warning: Failed to set Unix socket permissions: {}",
+                e
+            );
         }
     }
 
@@ -800,6 +836,66 @@ pub async fn run_ipc_server(
                 eprintln!("IPC Socket accept error: {}", e);
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub async fn run_managed_browser_launcher(url_args: &[String]) {
+    if url_args.len() > 1 {
+        eprintln!("Usage: guardian-agent --managed-browser [http(s)://url]");
+        std::process::exit(2);
+    }
+    let url = url_args.first().cloned();
+    let env_keys = [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_TYPE",
+    ];
+    let mut env = std::collections::HashMap::new();
+    for key in env_keys {
+        if let Ok(value) = std::env::var(key) {
+            env.insert(key.to_string(), value);
+        }
+    }
+    let request = serde_json::json!({
+        "type": "OPEN_MANAGED_BROWSER",
+        "url": url,
+        "env": env,
+    });
+
+    let result = async {
+        let mut stream = tokio::net::UnixStream::connect("/run/guardian-agent/ipc.sock")
+            .await
+            .map_err(|error| format!("Guardian agent IPC is unavailable: {}", error))?;
+        let payload = serde_json::to_vec(&request)
+            .map_err(|error| format!("Failed to encode browser launch request: {}", error))?;
+        write_framed_message(&mut stream, &payload)
+            .await
+            .map_err(|error| format!("Failed to send browser launch request: {}", error))?;
+        let response = read_framed_message(&mut stream)
+            .await
+            .map_err(|error| format!("Failed to read browser launch response: {}", error))?;
+        let parsed: serde_json::Value = serde_json::from_slice(&response)
+            .map_err(|error| format!("Invalid browser launch response: {}", error))?;
+        if parsed.get("success").and_then(|value| value.as_bool()) == Some(true) {
+            Ok(())
+        } else {
+            Err(parsed
+                .get("message")
+                .and_then(|value| value.as_str())
+                .unwrap_or("Managed browser launch was refused")
+                .to_string())
+        }
+    }
+    .await;
+
+    if let Err(message) = result {
+        eprintln!("{}", message);
+        std::process::exit(1);
     }
 }
 
